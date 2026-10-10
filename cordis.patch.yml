@@ -1,6 +1,6 @@
 - insert:
     - id: repo-push-access
-      name: '@local/repo-push-access'
+      name: dsh-repo-push-access
       config:
         github:
           deviceClientId: ''

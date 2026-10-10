@@ -6,7 +6,7 @@
  * and repository/package browsers.
  */
 window.__ModuleLoader__.load({
-	id: '@local/repo-push-access',
+	id: 'dsh-repo-push-access',
 	factory(require) {
 		const React = require('react');
 		const h = React.createElement;

@@ -19,7 +19,7 @@
 在 DSH 插件管理器中安装本项目目录，或安装已发布的 npm 包：
 
 ```bash
-npm install <npm-package-name>
+npm install dsh-repo-push-access
 ```
 
 安装后重启 DSH Host，使 Host 路由和 Client 设置页生效。

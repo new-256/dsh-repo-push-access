@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "仓库推送权限",
-    "description": "管理用户已授权的 GitHub、npm 及其他相关仓库推送凭据，支持权限检测与智能体工具调用。"
+    "description": "管理 GitHub、GitLab、npm 及其他相关仓库的用户授权与推送权限，支持账号登录授权和权限检测。"
   }
 }

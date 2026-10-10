@@ -57,8 +57,9 @@ async function fetchTimed(input, init = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_
 }
 
 function runCommand(command, args, cwd, env, signal) {
+	const safeCwd = typeof cwd === 'string' ? cwd : cwd && typeof cwd.path === 'string' ? cwd.path : cwd && typeof cwd.workspace === 'string' ? cwd.workspace : process.cwd();
 	return new Promise((resolve, reject) => {
-		const child = spawn(command, args, { cwd, env, windowsHide: true, shell: false });
+		const child = spawn(command, args, { cwd: safeCwd, env, windowsHide: true, shell: false });
 		let stdout = '';
 		let stderr = '';
 		child.stdout.on('data', (chunk) => { stdout = (stdout + chunk.toString()).slice(-4000); });

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Repository Push Access",
+    "description": "Manage user-authorized push credentials for GitHub, npm and related repositories, with permission checks and agent tools."
+  }
+}

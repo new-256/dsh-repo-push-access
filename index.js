@@ -271,6 +271,7 @@ class RepoPushManager {
 		return { sourceId: source.id, token };
 	}
 
+	async disconnect(sourceId) {
 		const source = this.findSource(sourceId);
 		if (!source) throw new AccessError(`未知来源：${sourceId}`, 'unknown-source');
 		this.dropDevice(source.id);
@@ -637,6 +638,9 @@ function buildRoutes(manager) {
 				writeJson(res, 200, { ok: true, ...await manager.revealToken(String(body.sourceId ?? '')) });
 			}),
 		},
+		{
+			kind: 'exact',
+			path: `${prefix}/disconnect`,
 			handler: routeHandler(async (req, res) => {
 				if (req.method !== 'POST') return writeJson(res, 405, { ok: false, error: 'method not allowed' });
 				const body = await readJsonBody(req, 4096);

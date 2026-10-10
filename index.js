@@ -292,7 +292,14 @@ class RepoPushManager {
 	}
 
 	async publish(input, signal) {
-		const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : '';
+		const workspaceValue = input.workspace;
+		const workspace = typeof workspaceValue === 'string'
+			? workspaceValue.trim()
+			: workspaceValue && typeof workspaceValue === 'object' && typeof workspaceValue.path === 'string'
+				? workspaceValue.path.trim()
+				: workspaceValue && typeof workspaceValue === 'object' && typeof workspaceValue.workspace === 'string'
+					? workspaceValue.workspace.trim()
+					: '';
 		if (!workspace) throw new AccessError('发布操作必须指定 workspace。', 'invalid-input');
 		if (input.confirm !== 'PUBLISH_REPO_PUSH_ACCESS_1_0_0') throw new AccessError('发布前必须明确确认：confirm=PUBLISH_REPO_PUSH_ACCESS_1_0_0。', 'confirmation-required');
 		const result = { workspace, github: null, npm: null };

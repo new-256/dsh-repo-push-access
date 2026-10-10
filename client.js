@@ -284,6 +284,7 @@ window.__ModuleLoader__.load({
 
 		function ConnectDialog({ t, source, onClose, onChanged }) {
 			const supportsDevice = source.deviceSupported === true;
+			const canUseToken = source.kind !== 'github';
 			const [method, setMethod] = React.useState(supportsDevice ? 'device' : 'token');
 			const [token, setToken] = React.useState('');
 			const [busy, setBusy] = React.useState(false);
@@ -351,24 +352,24 @@ window.__ModuleLoader__.load({
 
 			return h(Modal, {
 				title, onClose,
-				footer: method === 'token'
+				footer: canUseToken && method === 'token'
 					? [
 						h('button', { className: 'rpa-btn', key: 'c', onClick: onClose, disabled: busy }, t('cancel')),
 						h('button', { className: 'rpa-btn rpa-btn-primary', key: 's', onClick: submitToken, disabled: busy || !token.trim() },
 							busy ? h(Spinner) : t('submit')),
 					]
-					: null,
+					: h('button', { className: 'rpa-btn', onClick: onClose }, t('close')),
 			},
 				supportsDevice
 					? h('div', { className: 'rpa-methods' },
 						h('button', { type: 'button', className: 'rpa-method', 'data-sel': method === 'device' ? '1' : '0', onClick: () => setMethod('device') },
 							h('b', null, t('methodDevice')), h('span', null, t('methodDeviceDesc'))),
-						h('button', { type: 'button', className: 'rpa-method', 'data-sel': method === 'token' ? '1' : '0', onClick: () => setMethod('token') },
-							h('b', null, t('methodToken')), h('span', null, t('methodTokenDesc'))))
+						canUseToken ? h('button', { type: 'button', className: 'rpa-method', 'data-sel': method === 'token' ? '1' : '0', onClick: () => setMethod('token') },
+							h('b', null, t('methodToken')), h('span', null, t('methodTokenDesc'))) : null)
 					: h('div', { className: 'rpa-help' },
 					source.kind === 'npm' ? t('npmAuthNote') : t('deviceUnavailable')),
 
-				method === 'token'
+				canUseToken && method === 'token'
 					? h('div', { className: 'rpa-field' },
 						h('label', { htmlFor: 'rpa-token' }, t('tokenLabel')),
 						h('input', {

@@ -284,7 +284,7 @@ window.__ModuleLoader__.load({
 
 		function ConnectDialog({ t, source, onClose, onChanged }) {
 			const supportsDevice = source.deviceSupported === true;
-			const canUseToken = source.kind !== 'github';
+			const canUseToken = true;
 			const [method, setMethod] = React.useState(supportsDevice ? 'device' : 'token');
 			const [token, setToken] = React.useState('');
 			const [busy, setBusy] = React.useState(false);

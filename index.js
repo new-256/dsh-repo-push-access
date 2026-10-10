@@ -742,10 +742,10 @@ function registerFlows(ctx, manager) {
 	const disposers = [];
 	for (const source of manager.sources) {
 		const key = manager.keyOf(source);
-		const methods = source.kind === 'github'
-			? (source.deviceClientId ? [{ id: 'device', label: 'GitHub account authorization' }] : [])
-			: [{ id: 'token', label: `${source.label} access token` }];
-		if (methods.length === 0) continue;
+		const methods = [{ id: 'token', label: `${source.label} access token` }];
+		if (source.kind === 'github' && source.deviceClientId) {
+			methods.unshift({ id: 'device', label: 'GitHub account authorization' });
+		}
 		try {
 			disposers.push(ctx.authorization.registerFlow({
 				key,

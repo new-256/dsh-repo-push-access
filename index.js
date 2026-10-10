@@ -1,6 +1,10 @@
+import { spawn } from 'node:child_process';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+
 /**
  * Repo Push Access — Host half.
- *
  * Manages user-authorized push credentials for GitHub, npm and configurable
  * GitLab / private registry sources. Credentials are stored as grant records
  * via the `credentials` service, exposed to the Client through /api routes and
@@ -52,7 +56,23 @@ async function fetchTimed(input, init = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_
 	}
 }
 
-/** Default sources always available without configuration. */
+function runCommand(command, args, cwd, env, signal) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(command, args, { cwd, env, windowsHide: true, shell: false });
+		let stdout = '';
+		let stderr = '';
+		child.stdout.on('data', (chunk) => { stdout = (stdout + chunk.toString()).slice(-4000); });
+		child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-4000); });
+		const abort = () => child.kill();
+		if (signal) signal.addEventListener('abort', abort, { once: true });
+		child.on('error', reject);
+		child.on('close', (code) => {
+			if (signal) signal.removeEventListener('abort', abort);
+			resolve({ code: code ?? 1, stdout: stdout.slice(-4000), stderr: stderr.slice(-4000) });
+		});
+	});
+}
+
 function defaultSources(config) {
 	const githubDevice = typeof config.github?.deviceClientId === 'string'
 		&& config.github.deviceClientId.trim() !== ''
@@ -269,6 +289,68 @@ class RepoPushManager {
 		const token = typeof grant?.token === 'string' ? grant.token : '';
 		if (!token) throw new AccessError('当前来源没有可复制的已保存凭据。', 'not-connected');
 		return { sourceId: source.id, token };
+	}
+
+	async publish(input, signal) {
+		const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : '';
+		if (!workspace) throw new AccessError('发布操作必须指定 workspace。', 'invalid-input');
+		if (input.confirm !== 'PUBLISH_REPO_PUSH_ACCESS_1_0_0') throw new AccessError('发布前必须明确确认：confirm=PUBLISH_REPO_PUSH_ACCESS_1_0_0。', 'confirmation-required');
+		const result = { workspace, github: null, npm: null };
+		if (input.dryRun === true) return { workspace, github: input.githubRepo || null, npm: input.npmPublish === true ? 'dry-run' : null, dryRun: true };
+		if (typeof input.githubRepo === 'string' && input.githubRepo.trim()) {
+			const github = await this.readGrant(this.findSource('github.com'));
+			if (!github?.token) throw new AccessError('GitHub 尚未连接，请先在插件页面完成连接。', 'not-connected');
+			const repo = input.githubRepo.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/$/, '');
+			if (!/^[^/\\s]+\/[^/\\s]+$/.test(repo)) throw new AccessError('githubRepo 必须是 owner/repo。', 'invalid-input');
+			const env = { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: bearer ${github.token}` };
+			let checkRes = await fetchTimed(new URL(`/repos/${repo}`, 'https://api.github.com'), { headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'user-agent': 'DSH-RepoPushAccess' } });
+			if (checkRes.status === 404) {
+				const parts = repo.split('/');
+				checkRes = await fetchTimed(new URL(`/user/repos`, 'https://api.github.com'), {
+					method: 'POST',
+					headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'DSH-RepoPushAccess' },
+					body: JSON.stringify({ name: parts[1], private: input.private !== false, auto_init: false }),
+				});
+				if (checkRes.status === 404) throw new AccessError(`GitHub 仓库 ${repo} 不存在且无法由当前账号创建；请确认 owner 是当前账号。`, 'target-not-found');
+				if (![201, 422].includes(checkRes.status) && !checkRes.ok) throw new AccessError(`创建 GitHub 仓库失败：HTTP ${checkRes.status}`, 'upstream-error');
+				if (checkRes.status === 422) {
+					const existing = await fetchTimed(new URL(`/repos/${repo}`, 'https://api.github.com'), { headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'user-agent': 'DSH-RepoPushAccess' } });
+					if (!existing.ok) throw new AccessError(`GitHub 仓库创建冲突：${repo}`, 'target-conflict');
+				}
+			} else if (!checkRes.ok) throw new AccessError(`GitHub 仓库预检失败：HTTP ${checkRes.status}`, 'upstream-error');
+			let r = await runCommand('git', ['-C', workspace, 'rev-parse', '--is-inside-work-tree'], env, signal);
+			if (r.code !== 0) throw new AccessError(`workspace 不是 Git 工作区：${r.stderr || r.stdout}`, 'publish-failed');
+			const remote = `https://github.com/${repo}.git`;
+			r = await runCommand('git', ['-C', workspace, 'remote', 'get-url', 'origin'], env, signal);
+			if (r.code === 0 && r.stdout.trim() !== remote) throw new AccessError(`当前 origin 是 ${r.stdout.trim()}，与目标 ${remote} 不一致；请先在项目内明确调整 remote。`, 'remote-mismatch');
+			if (r.code !== 0) await runCommand('git', ['-C', workspace, 'remote', 'add', 'origin', remote], env, signal);
+			for (const args of [['add', '-A'], ['commit', '-m', '发布 repo-push-access v1.0.0'], ['push', '-u', 'origin', 'HEAD:main']]) {
+				r = await runCommand('git', ['-C', workspace, ...args], env, signal);
+				if (r.code !== 0 && !(args[0] === 'commit' && /nothing to commit/i.test(`${r.stdout} ${r.stderr}`))) throw new AccessError(`GitHub 发布失败：${r.stderr || r.stdout}`, 'publish-failed');
+			}
+			result.github = { repo, pushed: true };
+		}
+		if (input.npmPublish === true) {
+			const manifestPath = join(workspace, 'package.json');
+			let manifest;
+			try { manifest = JSON.parse(await (await import('node:fs/promises')).readFile(manifestPath, 'utf8')); }
+			catch { throw new AccessError('workspace 缺少有效 package.json，无法发布 npm 包。', 'invalid-package'); }
+			if (manifest.private === true) throw new AccessError('package.json 标记为 private，npm 不允许发布；请明确改为 false。', 'private-package');
+			if (typeof manifest.name !== 'string' || manifest.name.startsWith('@local/')) throw new AccessError('请先在 package.json 设置正式 npm 包名（不可使用 @local scope）。', 'invalid-package-name');
+			const npm = await this.readGrant(this.findSource('registry.npmjs.org'));
+			if (!npm?.token) throw new AccessError('npm 尚未连接，请先在插件页面完成连接。', 'not-connected');
+			const dir = await mkdtemp(join(tmpdir(), 'dsh-rpa-npm-'));
+			const config = join(dir, 'npmrc');
+			try {
+				await writeFile(config, `//registry.npmjs.org/:_authToken=${npm.token}\nalways-auth=true\n`, { encoding: 'utf8', mode: 0o600 });
+				const npmCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+				const r = await runCommand(process.execPath, [npmCli, 'publish', '--registry', 'https://registry.npmjs.org/'], workspace, { ...process.env, NPM_CONFIG_USERCONFIG: config }, signal);
+				if (r.code !== 0) throw new AccessError(`npm 发布失败：${r.stderr || r.stdout}`, 'publish-failed');
+				result.npm = { published: true };
+			} finally { await rm(dir, { recursive: true, force: true }); }
+		}
+		if (!result.github && !result.npm) throw new AccessError('至少指定 githubRepo 或 npmPublish=true。', 'invalid-input');
+		return result;
 	}
 
 	async disconnect(sourceId) {
@@ -718,10 +800,9 @@ function buildTool(manager) {
 	return {
 		name: 'repo_push_access',
 		description: [
-			'Manage user-authorized repository push permissions (GitHub, GitLab, npm registries).',
-			'state: list sources with connection status; check: test push/publish permission for one repo or package;',
-			'refresh: re-validate a stored credential; connect: validate and store a token provided by the user;',
-			'disconnect: remove the stored credential for a source.',
+			'管理已连接的 GitHub、GitLab 与 npm 来源，自动复用 DSH credential storage 中的授权凭据。',
+			'state/check/refresh/connect/disconnect 管理连接和权限；publish 可对指定本地项目创建/推送 GitHub 仓库和发布 npm 包。',
+			'publish 必须明确指定 workspace、目标并提供固定确认串；dryRun=true 只做本地配置校验，不执行网络发布。',
 		].join(' '),
 		parameters: {
 			type: 'object',
@@ -729,7 +810,7 @@ function buildTool(manager) {
 			properties: {
 				action: {
 					type: 'string',
-					enum: ['state', 'check', 'refresh', 'connect', 'disconnect'],
+					enum: ['state', 'check', 'refresh', 'connect', 'disconnect', 'publish'],
 					description: 'The operation to perform.',
 				},
 				sourceId: {
@@ -740,10 +821,12 @@ function buildTool(manager) {
 					type: 'string',
 					description: 'check: owner/repo for GitHub, project path for GitLab, package name for npm.',
 				},
-				token: {
-					type: 'string',
-					description: 'connect: the access token supplied by the user.',
-				},
+				token: { type: 'string', description: 'connect: the access token supplied by the user.' },
+				workspace: { type: 'string', description: 'publish: local workspace path to publish.' },
+				githubRepo: { type: 'string', description: 'publish: GitHub owner/repo target.' },
+				npmPublish: { type: 'boolean', description: 'publish: publish the workspace package to npm.' },
+				confirm: { type: 'string', description: 'publish: must exactly equal PUBLISH_REPO_PUSH_ACCESS_1_0_0 to authorize publishing.' },
+				dryRun: { type: 'boolean', description: 'publish: validate configuration without making changes.' },
 			},
 			required: ['action'],
 		},
@@ -763,6 +846,8 @@ function buildTool(manager) {
 					return await manager.refresh(String(input.sourceId ?? ''), exec.signal);
 				case 'connect':
 					return await manager.connect(String(input.sourceId ?? ''), String(input.token ?? ''), 'token', exec.signal);
+				case 'publish':
+					return await manager.publish(input, exec.signal);
 				case 'disconnect':
 					return await manager.disconnect(String(input.sourceId ?? ''));
 				default:

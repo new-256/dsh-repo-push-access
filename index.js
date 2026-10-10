@@ -318,14 +318,14 @@ class RepoPushManager {
 					if (!existing.ok) throw new AccessError(`GitHub 仓库创建冲突：${repo}`, 'target-conflict');
 				}
 			} else if (!checkRes.ok) throw new AccessError(`GitHub 仓库预检失败：HTTP ${checkRes.status}`, 'upstream-error');
-			let r = await runCommand('git', ['-C', workspace, 'rev-parse', '--is-inside-work-tree'], env, signal);
+			let r = await runCommand('git', ['-C', workspace, 'rev-parse', '--is-inside-work-tree'], workspace, env, signal);
 			if (r.code !== 0) throw new AccessError(`workspace 不是 Git 工作区：${r.stderr || r.stdout}`, 'publish-failed');
 			const remote = `https://github.com/${repo}.git`;
-			r = await runCommand('git', ['-C', workspace, 'remote', 'get-url', 'origin'], env, signal);
+			r = await runCommand('git', ['-C', workspace, 'remote', 'get-url', 'origin'], workspace, env, signal);
 			if (r.code === 0 && r.stdout.trim() !== remote) throw new AccessError(`当前 origin 是 ${r.stdout.trim()}，与目标 ${remote} 不一致；请先在项目内明确调整 remote。`, 'remote-mismatch');
-			if (r.code !== 0) await runCommand('git', ['-C', workspace, 'remote', 'add', 'origin', remote], env, signal);
+			if (r.code !== 0) await runCommand('git', ['-C', workspace, 'remote', 'add', 'origin', remote], workspace, env, signal);
 			for (const args of [['add', '-A'], ['commit', '-m', '发布 repo-push-access v1.0.0'], ['push', '-u', 'origin', 'HEAD:main']]) {
-				r = await runCommand('git', ['-C', workspace, ...args], env, signal);
+				r = await runCommand('git', ['-C', workspace, ...args], workspace, env, signal);
 				if (r.code !== 0 && !(args[0] === 'commit' && /nothing to commit/i.test(`${r.stdout} ${r.stderr}`))) throw new AccessError(`GitHub 发布失败：${r.stderr || r.stdout}`, 'publish-failed');
 			}
 			result.github = { repo, pushed: true };

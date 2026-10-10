@@ -7,8 +7,27 @@
  * to the Agent through the `repo_push_access` tool.
  */
 
-const NS_PREFIX = 'repo-push-access:';
+const NS_PREFIX = 'repo-push-access/';
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+
+/**
+ * Fold a source id into one legal credential-key segment.
+ *
+ * The `credentials` service admits keys of the exact shape `<scope>/<id>`,
+ * where both segments must match `/^[a-z][a-z0-9-]*$/`. A source id is a host
+ * or a user-chosen label, so it may carry dots, uppercase or other characters
+ * the key grammar rejects — `github.com` would make the whole credential
+ * document unreadable at the next boot and take the required `credentials`
+ * plugin down with it. Fold every illegal run into a single `-`, and make sure
+ * the segment still opens with a letter.
+ * @param {string} value - the raw source id.
+ * @returns {string} a legal key segment.
+ */
+function keySegment(value) {
+	const slug = String(value).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/-{2,}/g, '-').replace(/^-+|-+$/g, '');
+	if (slug === '') return 'source';
+	return /^[a-z]/.test(slug) ? slug : `s-${slug}`;
+}
 
 class AccessError extends Error {
 	/** @param {string} message @param {string} [code] */
@@ -183,7 +202,7 @@ class RepoPushManager {
 	}
 
 	keyOf(source) {
-		return /** @type {import('@deepseek-ai/dsh-authorization').CredentialKey} */ (NS_PREFIX + source.id);
+		return /** @type {import('@deepseek-ai/dsh-authorization').CredentialKey} */ (NS_PREFIX + keySegment(source.id));
 	}
 
 	/** @param {Record<string, unknown>} source */
@@ -243,7 +262,15 @@ class RepoPushManager {
 		return { id: source.id, account: info.account, scopes: info.scopes };
 	}
 
-	async disconnect(sourceId) {
+	async revealToken(sourceId) {
+		const source = this.findSource(sourceId);
+		if (!source) throw new AccessError(`未知来源：${sourceId}`, 'unknown-source');
+		const grant = await this.readGrant(source);
+		const token = typeof grant?.token === 'string' ? grant.token : '';
+		if (!token) throw new AccessError('当前来源没有可复制的已保存凭据。', 'not-connected');
+		return { sourceId: source.id, token };
+	}
+
 		const source = this.findSource(sourceId);
 		if (!source) throw new AccessError(`未知来源：${sourceId}`, 'unknown-source');
 		this.dropDevice(source.id);
@@ -602,7 +629,14 @@ function buildRoutes(manager) {
 		},
 		{
 			kind: 'exact',
-			path: `${prefix}/disconnect`,
+			path: `${prefix}/reveal-token`,
+			handler: routeHandler(async (req, res) => {
+				if (req.method !== 'POST') return writeJson(res, 405, { ok: false, error: 'method not allowed' });
+				const body = await readJsonBody(req, 4096);
+				if (!body) return writeJson(res, 400, { ok: false, error: 'invalid JSON body' });
+				writeJson(res, 200, { ok: true, ...await manager.revealToken(String(body.sourceId ?? '')) });
+			}),
+		},
 			handler: routeHandler(async (req, res) => {
 				if (req.method !== 'POST') return writeJson(res, 405, { ok: false, error: 'method not allowed' });
 				const body = await readJsonBody(req, 4096);

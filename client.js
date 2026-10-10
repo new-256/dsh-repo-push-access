@@ -79,7 +79,9 @@ window.__ModuleLoader__.load({
 			githubTokenHelp: '令牌创建地址：GitHub → Settings → Developer settings → Personal access tokens；经典令牌需勾选 repo 与 workflow。',
 			npmTokenHelp: '令牌创建地址：npmjs.com → Access Tokens；需要 Automation 或 Publish 级别的令牌。',
 			gitlabTokenHelp: '令牌创建地址：GitLab → Preferences → Access Tokens；需勾选 write_repository 权限。',
-			back: '返回',
+			copyToken: '复制已保存令牌',
+			copySuccess: '令牌已复制',
+			copyFailed: '复制失败',
 		};
 
 		const en = {
@@ -143,7 +145,9 @@ window.__ModuleLoader__.load({
 			githubTokenHelp: 'Create a token at GitHub → Settings → Developer settings → Personal access tokens; classic tokens need repo and workflow scopes.',
 			npmTokenHelp: 'Create a token at npmjs.com → Access Tokens; a Publish or Automation token is required.',
 			gitlabTokenHelp: 'Create a token at GitLab → Preferences → Access Tokens with write_repository scope.',
-			back: 'Back',
+			copyToken: 'Copy saved token',
+			copySuccess: 'Token copied',
+			copyFailed: 'Copy failed',
 		};
 
 		/* -------------------------------------------------------------- */
@@ -524,8 +528,20 @@ window.__ModuleLoader__.load({
 			const [connectOpen, setConnectOpen] = React.useState(false);
 			const [listOpen, setListOpen] = React.useState(false);
 			const [error, setError] = React.useState('');
+			const [copyStatus, setCopyStatus] = React.useState('');
 
-			async function withBusy(fn) {
+			async function copySavedToken() {
+				setCopyStatus('');
+				try {
+					const data = await call('reveal-token', { body: { sourceId: source.id } });
+					await navigator.clipboard.writeText(data.token);
+					setCopyStatus(t('copySuccess'));
+					setTimeout(() => setCopyStatus(''), 2500);
+				} catch (e) {
+					setCopyStatus(`${t('copyFailed')}: ${e.message}`);
+				}
+			}
+
 				setError('');
 				setBusyAll(true);
 				try {
@@ -578,9 +594,11 @@ window.__ModuleLoader__.load({
 								? h('div', { className: 'rpa-line' }, h('span', { className: 'rpa-k' }, t('validatedAt')), h('span', null, formatTime(source.validatedAt)))
 								: null,
 							h('div', { className: 'rpa-actions' },
+								h('button', { className: 'rpa-btn', disabled: busyAll, onClick: copySavedToken }, t('copyToken')),
 								h('button', { className: 'rpa-btn', disabled: busyAll, onClick: () => withBusy(() => call('refresh', { body: { sourceId: source.id } })) }, t('refresh')),
 								h('button', { className: 'rpa-btn', disabled: busyAll, onClick: () => setListOpen(true) },
 									source.kind === 'npm' ? t('browsePackages') : t('browseRepos'))),
+							copyStatus ? h('div', { className: copyStatus.startsWith(t('copyFailed')) ? 'rpa-error' : 'rpa-ok' }, copyStatus) : null,
 							error ? h('div', { className: 'rpa-error' }, error) : null),
 						h(CheckPanel, { t, source }))
 					: error ? h('div', { className: 'rpa-detail' }, h('div', { className: 'rpa-error' }, error)) : null,

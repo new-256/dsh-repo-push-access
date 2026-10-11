@@ -18,7 +18,8 @@
     "icon.svg",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE"
+    "LICENSE",
+    "HANDOFF.md"
   ],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

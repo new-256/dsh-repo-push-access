@@ -12,6 +12,13 @@ import { join, dirname } from 'node:path';
  */
 
 const NS_PREFIX = 'repo-push-access/';
+
+/**
+ * Host-side plugin version. Reported by `publish` with `dryRun`, so a loaded
+ * Host can be told apart from an older cached module without side effects.
+ */
+const PLUGIN_VERSION = '1.0.2';
+
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 
 /**
@@ -304,7 +311,7 @@ class RepoPushManager {
 		if (!workspace) throw new AccessError('发布操作必须指定 workspace。', 'invalid-input');
 		if (input.confirm !== 'PUBLISH_REPO_PUSH_ACCESS_1_0_0') throw new AccessError('发布前必须明确确认：confirm=PUBLISH_REPO_PUSH_ACCESS_1_0_0。', 'confirmation-required');
 		const result = { workspace, github: null, npm: null };
-		if (input.dryRun === true) return { workspace, github: input.githubRepo || null, npm: input.npmPublish === true ? 'dry-run' : null, dryRun: true };
+		if (input.dryRun === true) return { workspace, pluginVersion: PLUGIN_VERSION, github: input.githubRepo || null, npm: input.npmPublish === true ? 'dry-run' : null, dryRun: true };
 		if (typeof input.githubRepo === 'string' && input.githubRepo.trim()) {
 			const github = await this.readGrant(this.findSource('github.com'));
 			if (!github?.token) throw new AccessError('GitHub 尚未连接，请先在插件页面完成连接。', 'not-connected');
@@ -361,11 +368,33 @@ class RepoPushManager {
 				if (r.code !== 0) throw new AccessError(`添加 remote origin 失败：${r.stderr || r.stdout}`, 'publish-failed');
 			}
 
-			for (const args of [['add', '-A'], ['commit', '-m', message], ['push', '-u', 'origin', `HEAD:${branch}`]]) {
+			for (const args of [['add', '-A'], ['commit', '-m', message]]) {
 				r = await runCommand('git', ['-C', workspace, ...args], workspace, env, signal);
 				if (r.code === 0) continue;
 				if (args[0] === 'commit' && /nothing to commit|no changes added/i.test(`${r.stdout} ${r.stderr}`)) continue;
 				throw new AccessError(`GitHub 发布失败（git ${args[0]}）：${r.stderr || r.stdout}`, 'publish-failed');
+			}
+
+			// A project normally targets a repository this call just created (empty), but a
+			// repository prepared on the web already carries a stub commit. A plain push is
+			// then rejected as non-fast-forward, so integrate that branch once and retry
+			// instead of leaving the project unpushed.
+			const pushArgs = ['-u', 'origin', `HEAD:${branch}`];
+			const pushed = await runCommand('git', ['-C', workspace, 'push', ...pushArgs], workspace, env, signal);
+			if (pushed.code !== 0) {
+				if (!/non-fast-forward|fetch first|rejected/i.test(`${pushed.stdout} ${pushed.stderr}`)) {
+					throw new AccessError(`GitHub 推送失败：${pushed.stderr || pushed.stdout}`, 'publish-failed');
+				}
+				const fetched = await runCommand('git', ['-C', workspace, 'fetch', 'origin', branch], workspace, env, signal);
+				if (fetched.code !== 0) throw new AccessError(`远程分支 ${branch} 已存在但无法获取：${fetched.stderr || fetched.stdout}`, 'publish-failed');
+				const merged = await runCommand('git', ['-C', workspace, 'merge', '--allow-unrelated-histories', '--no-edit', 'FETCH_HEAD'], workspace, env, signal);
+				if (merged.code !== 0) {
+					await runCommand('git', ['-C', workspace, 'merge', '--abort'], workspace, env, signal);
+					throw new AccessError(`远程 ${branch} 分支已有内容，自动合并失败（可能存在文件冲突）。请在项目中手动合并后重试：${merged.stderr || merged.stdout}`, 'merge-conflict');
+				}
+				const retried = await runCommand('git', ['-C', workspace, 'push', ...pushArgs], workspace, env, signal);
+				if (retried.code !== 0) throw new AccessError(`合并远程分支后推送仍失败：${retried.stderr || retried.stdout}`, 'publish-failed');
+				result.mergedRemote = true;
 			}
 
 			if (input.pushTags === true) {

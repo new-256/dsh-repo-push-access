@@ -1,6 +1,6 @@
 {
   "name": "dsh-repo-push-access",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": false,
   "type": "module",
   "description": "管理 GitHub、GitLab、npm 及其他相关仓库的用户授权与推送权限。",

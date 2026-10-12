@@ -311,32 +311,69 @@ class RepoPushManager {
 			const repo = input.githubRepo.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/$/, '');
 			if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) throw new AccessError('githubRepo 必须是 owner/repo。', 'invalid-input');
 			const env = { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${github.token}`).toString('base64')}` };
+			const [owner, repoName] = repo.split('/');
+			const branch = typeof input.branch === 'string' && input.branch.trim() !== '' ? input.branch.trim() : 'main';
+			const message = typeof input.commitMessage === 'string' && input.commitMessage.trim() !== ''
+				? input.commitMessage.trim()
+				: `chore: publish ${new Date().toISOString().slice(0, 10)}`;
 			let checkRes = await fetchTimed(new URL(`/repos/${repo}`, 'https://api.github.com'), { headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'user-agent': 'DSH-RepoPushAccess' } });
 			if (checkRes.status === 404) {
-				const parts = repo.split('/');
-				checkRes = await fetchTimed(new URL(`/user/repos`, 'https://api.github.com'), {
+				// A personal target is created under the authenticated user; an organisation
+				// target must go through /orgs/{owner}/repos or the repository lands in the
+				// wrong namespace.
+				const login = typeof github.account === 'string' ? github.account.toLowerCase() : '';
+				const createPath = login !== '' && owner.toLowerCase() === login ? '/user/repos' : `/orgs/${owner}/repos`;
+				checkRes = await fetchTimed(new URL(createPath, 'https://api.github.com'), {
 					method: 'POST',
 					headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'DSH-RepoPushAccess' },
-					body: JSON.stringify({ name: parts[1], private: input.private !== false, auto_init: false }),
+					body: JSON.stringify({ name: repoName, private: input.private !== false, auto_init: false }),
 				});
-				if (checkRes.status === 404) throw new AccessError(`GitHub 仓库 ${repo} 不存在且无法由当前账号创建；请确认 owner 是当前账号。`, 'target-not-found');
+				if ([403, 404].includes(checkRes.status)) throw new AccessError(`无法在 ${owner} 下创建仓库 ${repoName}（HTTP ${checkRes.status}）；请确认 owner 存在且当前账号有创建权限。`, 'target-not-found');
 				if (![201, 422].includes(checkRes.status) && !checkRes.ok) throw new AccessError(`创建 GitHub 仓库失败：HTTP ${checkRes.status}`, 'upstream-error');
 				if (checkRes.status === 422) {
 					const existing = await fetchTimed(new URL(`/repos/${repo}`, 'https://api.github.com'), { headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'user-agent': 'DSH-RepoPushAccess' } });
 					if (!existing.ok) throw new AccessError(`GitHub 仓库创建冲突：${repo}`, 'target-conflict');
 				}
+				result.githubCreated = true;
 			} else if (!checkRes.ok) throw new AccessError(`GitHub 仓库预检失败：HTTP ${checkRes.status}`, 'upstream-error');
+
+			// A brand-new project is not a Git repository yet. Publishing must initialize
+			// it; refusing here is what made every fresh project fail to push.
 			let r = await runCommand('git', ['-C', workspace, 'rev-parse', '--is-inside-work-tree'], workspace, env, signal);
-			if (r.code !== 0) throw new AccessError(`workspace 不是 Git 工作区：${r.stderr || r.stdout}`, 'publish-failed');
+			if (r.code !== 0) {
+				r = await runCommand('git', ['-C', workspace, 'init', '-b', branch], workspace, env, signal);
+				if (r.code !== 0) throw new AccessError(`初始化 Git 仓库失败：${r.stderr || r.stdout}`, 'publish-failed');
+				result.gitInitialized = true;
+			}
+
+			// Git refuses to commit without an identity; surface it instead of failing opaquely.
+			const nameOut = await runCommand('git', ['-C', workspace, 'config', 'user.name'], workspace, env, signal);
+			const emailOut = await runCommand('git', ['-C', workspace, 'config', 'user.email'], workspace, env, signal);
+			if (nameOut.stdout.trim() === '' || emailOut.stdout.trim() === '') {
+				throw new AccessError('Git 未配置 user.name / user.email，无法创建提交。请先执行 git config --global user.name "名字" 与 git config --global user.email "邮箱"。', 'git-identity-missing');
+			}
+
 			const remote = `https://github.com/${repo}.git`;
 			r = await runCommand('git', ['-C', workspace, 'remote', 'get-url', 'origin'], workspace, env, signal);
 			if (r.code === 0 && r.stdout.trim() !== remote) throw new AccessError(`当前 origin 是 ${r.stdout.trim()}，与目标 ${remote} 不一致；请先在项目内明确调整 remote。`, 'remote-mismatch');
-			if (r.code !== 0) await runCommand('git', ['-C', workspace, 'remote', 'add', 'origin', remote], workspace, env, signal);
-			for (const args of [['add', '-A'], ['commit', '-m', '发布 repo-push-access v1.0.0'], ['push', '-u', 'origin', 'HEAD:main']]) {
-				r = await runCommand('git', ['-C', workspace, ...args], workspace, env, signal);
-				if (r.code !== 0 && !(args[0] === 'commit' && /nothing to commit/i.test(`${r.stdout} ${r.stderr}`))) throw new AccessError(`GitHub 发布失败：${r.stderr || r.stdout}`, 'publish-failed');
+			if (r.code !== 0) {
+				r = await runCommand('git', ['-C', workspace, 'remote', 'add', 'origin', remote], workspace, env, signal);
+				if (r.code !== 0) throw new AccessError(`添加 remote origin 失败：${r.stderr || r.stdout}`, 'publish-failed');
 			}
-			result.github = { repo, pushed: true };
+
+			for (const args of [['add', '-A'], ['commit', '-m', message], ['push', '-u', 'origin', `HEAD:${branch}`]]) {
+				r = await runCommand('git', ['-C', workspace, ...args], workspace, env, signal);
+				if (r.code === 0) continue;
+				if (args[0] === 'commit' && /nothing to commit|no changes added/i.test(`${r.stdout} ${r.stderr}`)) continue;
+				throw new AccessError(`GitHub 发布失败（git ${args[0]}）：${r.stderr || r.stdout}`, 'publish-failed');
+			}
+
+			if (input.pushTags === true) {
+				r = await runCommand('git', ['-C', workspace, 'push', 'origin', '--tags'], workspace, env, signal);
+				if (r.code !== 0) throw new AccessError(`推送 Git 标签失败：${r.stderr || r.stdout}`, 'publish-failed');
+				result.tagsPushed = true;
+			}
+			result.github = { repo, branch, pushed: true, initialized: result.gitInitialized === true };
 		}
 		if (input.npmPublish === true) {
 			const manifestPath = join(workspace, 'package.json');
@@ -810,6 +847,7 @@ function buildTool(manager) {
 		description: [
 			'管理已连接的 GitHub、GitLab 与 npm 来源，自动复用 DSH credential storage 中的授权凭据。',
 			'state/check/refresh/connect/disconnect 管理连接和权限；publish 可对指定本地项目创建/推送 GitHub 仓库和发布 npm 包。',
+			'publish 支持尚未初始化 Git 的全新项目：会自动 git init、首次提交并推送，也可用 pushTags 推送标签。',
 			'publish 必须明确指定 workspace、目标并提供固定确认串；dryRun=true 只做本地配置校验，不执行网络发布。',
 		].join(' '),
 		parameters: {
@@ -832,6 +870,10 @@ function buildTool(manager) {
 				token: { type: 'string', description: 'connect: the access token supplied by the user.' },
 				workspace: { type: 'string', description: 'publish: local workspace path to publish.' },
 				githubRepo: { type: 'string', description: 'publish: GitHub owner/repo target.' },
+				branch: { type: 'string', description: 'publish: target branch, default main.' },
+				commitMessage: { type: 'string', description: 'publish: commit message, default "chore: publish <date>".' },
+				pushTags: { type: 'boolean', description: 'publish: also push local Git tags to origin.' },
+				private: { type: 'boolean', description: 'publish: whether a newly created GitHub repository is private, default true.' },
 				npmPublish: { type: 'boolean', description: 'publish: publish the workspace package to npm.' },
 				confirm: { type: 'string', description: 'publish: must exactly equal PUBLISH_REPO_PUSH_ACCESS_1_0_0 to authorize publishing.' },
 				dryRun: { type: 'boolean', description: 'publish: validate configuration without making changes.' },

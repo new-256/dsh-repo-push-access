@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 
@@ -17,7 +17,7 @@ const NS_PREFIX = 'repo-push-access/';
  * Host-side plugin version. Reported by `publish` with `dryRun`, so a loaded
  * Host can be told apart from an older cached module without side effects.
  */
-const PLUGIN_VERSION = '1.0.2';
+const PLUGIN_VERSION = '1.1.0';
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 
@@ -310,121 +310,265 @@ class RepoPushManager {
 					: '';
 		if (!workspace) throw new AccessError('发布操作必须指定 workspace。', 'invalid-input');
 		if (input.confirm !== 'PUBLISH_REPO_PUSH_ACCESS_1_0_0') throw new AccessError('发布前必须明确确认：confirm=PUBLISH_REPO_PUSH_ACCESS_1_0_0。', 'confirmation-required');
+
+		const isDryRun = input.dryRun === true;
+		/** @type {Array<{target:string, check:string, ok:boolean, detail:string}>} */
+		const checks = [];
 		const result = { workspace, github: null, npm: null };
-		if (input.dryRun === true) return { workspace, pluginVersion: PLUGIN_VERSION, github: input.githubRepo || null, npm: input.npmPublish === true ? 'dry-run' : null, dryRun: true };
+
+		/* ==================== GitHub ==================== */
+
 		if (typeof input.githubRepo === 'string' && input.githubRepo.trim()) {
 			const github = await this.readGrant(this.findSource('github.com'));
 			if (!github?.token) throw new AccessError('GitHub 尚未连接，请先在插件页面完成连接。', 'not-connected');
+			checks.push({ target: 'github', check: 'credential', ok: true, detail: github.account });
+
 			const repo = input.githubRepo.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/$/, '');
 			if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) throw new AccessError('githubRepo 必须是 owner/repo。', 'invalid-input');
+			checks.push({ target: 'github', check: 'repo-format', ok: true, detail: repo });
+
 			const env = { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${github.token}`).toString('base64')}` };
 			const [owner, repoName] = repo.split('/');
 			const branch = typeof input.branch === 'string' && input.branch.trim() !== '' ? input.branch.trim() : 'main';
 			const message = typeof input.commitMessage === 'string' && input.commitMessage.trim() !== ''
 				? input.commitMessage.trim()
 				: `chore: publish ${new Date().toISOString().slice(0, 10)}`;
-			let checkRes = await fetchTimed(new URL(`/repos/${repo}`, 'https://api.github.com'), { headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'user-agent': 'DSH-RepoPushAccess' } });
-			if (checkRes.status === 404) {
-				// A personal target is created under the authenticated user; an organisation
-				// target must go through /orgs/{owner}/repos or the repository lands in the
-				// wrong namespace.
-				const login = typeof github.account === 'string' ? github.account.toLowerCase() : '';
-				const createPath = login !== '' && owner.toLowerCase() === login ? '/user/repos' : `/orgs/${owner}/repos`;
-				checkRes = await fetchTimed(new URL(createPath, 'https://api.github.com'), {
-					method: 'POST',
-					headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'DSH-RepoPushAccess' },
-					body: JSON.stringify({ name: repoName, private: input.private !== false, auto_init: false }),
-				});
-				if ([403, 404].includes(checkRes.status)) throw new AccessError(`无法在 ${owner} 下创建仓库 ${repoName}（HTTP ${checkRes.status}）；请确认 owner 存在且当前账号有创建权限。`, 'target-not-found');
-				if (![201, 422].includes(checkRes.status) && !checkRes.ok) throw new AccessError(`创建 GitHub 仓库失败：HTTP ${checkRes.status}`, 'upstream-error');
-				if (checkRes.status === 422) {
-					const existing = await fetchTimed(new URL(`/repos/${repo}`, 'https://api.github.com'), { headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'user-agent': 'DSH-RepoPushAccess' } });
-					if (!existing.ok) throw new AccessError(`GitHub 仓库创建冲突：${repo}`, 'target-conflict');
-				}
-				result.githubCreated = true;
-			} else if (!checkRes.ok) throw new AccessError(`GitHub 仓库预检失败：HTTP ${checkRes.status}`, 'upstream-error');
 
-			// A brand-new project is not a Git repository yet. Publishing must initialize
-			// it; refusing here is what made every fresh project fail to push.
+			// Repo existence check (read-only, always runs)
+			let checkRes = await fetchTimed(new URL(`/repos/${repo}`, 'https://api.github.com'), {
+				headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'user-agent': 'DSH-RepoPushAccess' },
+			});
+			if (checkRes.status === 404) {
+				if (isDryRun) {
+					const login = typeof github.account === 'string' ? github.account.toLowerCase() : '';
+					const willUseOrg = login !== '' && owner.toLowerCase() !== login;
+					checks.push({ target: 'github', check: 'repo-status', ok: true, detail: `仓库不存在，将${willUseOrg ? `在 org ${owner} 下` : '在个人账号下'}创建 ${repo}` });
+				} else {
+					const login = typeof github.account === 'string' ? github.account.toLowerCase() : '';
+					const createPath = login !== '' && owner.toLowerCase() === login ? '/user/repos' : `/orgs/${owner}/repos`;
+					checkRes = await fetchTimed(new URL(createPath, 'https://api.github.com'), {
+						method: 'POST',
+						headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'DSH-RepoPushAccess' },
+						body: JSON.stringify({ name: repoName, private: input.private !== false, auto_init: false }),
+					});
+					if ([403, 404].includes(checkRes.status)) throw new AccessError(`无法在 ${owner} 下创建仓库 ${repoName}（HTTP ${checkRes.status}）；请确认 owner 存在且当前账号有创建权限。`, 'target-not-found');
+					if (![201, 422].includes(checkRes.status) && !checkRes.ok) throw new AccessError(`创建 GitHub 仓库失败：HTTP ${checkRes.status}`, 'upstream-error');
+					if (checkRes.status === 422) {
+						const existing = await fetchTimed(new URL(`/repos/${repo}`, 'https://api.github.com'), { headers: { authorization: `Bearer ${github.token}`, accept: 'application/vnd.github+json', 'user-agent': 'DSH-RepoPushAccess' } });
+						if (!existing.ok) throw new AccessError(`GitHub 仓库创建冲突：${repo}`, 'target-conflict');
+					}
+					result.githubCreated = true;
+					checks.push({ target: 'github', check: 'repo-status', ok: true, detail: `已创建 ${repo}` });
+				}
+			} else if (!checkRes.ok) {
+				throw new AccessError(`GitHub 仓库预检失败：HTTP ${checkRes.status}`, 'upstream-error');
+			} else {
+				checks.push({ target: 'github', check: 'repo-status', ok: true, detail: '已存在' });
+			}
+
+			// Git workspace check (read-only, always runs)
 			let r = await runCommand('git', ['-C', workspace, 'rev-parse', '--is-inside-work-tree'], workspace, env, signal);
-			if (r.code !== 0) {
+			const needsInit = r.code !== 0;
+			checks.push({ target: 'github', check: 'git-workspace', ok: true, detail: needsInit ? '工作区未初始化，将执行 git init' : '已是 Git 仓库' });
+			if (needsInit && !isDryRun) {
 				r = await runCommand('git', ['-C', workspace, 'init', '-b', branch], workspace, env, signal);
 				if (r.code !== 0) throw new AccessError(`初始化 Git 仓库失败：${r.stderr || r.stdout}`, 'publish-failed');
 				result.gitInitialized = true;
 			}
 
-			// Git refuses to commit without an identity; surface it instead of failing opaquely.
+			// Git identity check (read-only, always runs)
 			const nameOut = await runCommand('git', ['-C', workspace, 'config', 'user.name'], workspace, env, signal);
 			const emailOut = await runCommand('git', ['-C', workspace, 'config', 'user.email'], workspace, env, signal);
-			if (nameOut.stdout.trim() === '' || emailOut.stdout.trim() === '') {
-				throw new AccessError('Git 未配置 user.name / user.email，无法创建提交。请先执行 git config --global user.name "名字" 与 git config --global user.email "邮箱"。', 'git-identity-missing');
-			}
+			const hasIdentity = nameOut.stdout.trim() !== '' && emailOut.stdout.trim() !== '';
+			checks.push({
+				target: 'github', check: 'git-identity', ok: hasIdentity,
+				detail: hasIdentity ? `${nameOut.stdout.trim()} <${emailOut.stdout.trim()}>` : '缺少 user.name/user.email，请先运行 git config --global user.name / user.email',
+			});
+			if (!hasIdentity && !isDryRun) throw new AccessError('Git 未配置 user.name / user.email，无法创建提交。请先执行 git config --global user.name "名字" 与 git config --global user.email "邮箱"。', 'git-identity-missing');
 
+			// Remote check
 			const remote = `https://github.com/${repo}.git`;
 			r = await runCommand('git', ['-C', workspace, 'remote', 'get-url', 'origin'], workspace, env, signal);
-			if (r.code === 0 && r.stdout.trim() !== remote) throw new AccessError(`当前 origin 是 ${r.stdout.trim()}，与目标 ${remote} 不一致；请先在项目内明确调整 remote。`, 'remote-mismatch');
-			if (r.code !== 0) {
+			if (r.code === 0 && r.stdout.trim() !== remote) {
+				checks.push({ target: 'github', check: 'remote', ok: false, detail: `origin=${r.stdout.trim()}，与目标 ${remote} 不一致` });
+				if (!isDryRun) throw new AccessError(`当前 origin 是 ${r.stdout.trim()}，与目标 ${remote} 不一致；请先在项目内明确调整 remote。`, 'remote-mismatch');
+			} else {
+				checks.push({ target: 'github', check: 'remote', ok: true, detail: r.code === 0 ? r.stdout.trim() : '将添加 origin' });
+			}
+			if (r.code !== 0 && !isDryRun) {
 				r = await runCommand('git', ['-C', workspace, 'remote', 'add', 'origin', remote], workspace, env, signal);
 				if (r.code !== 0) throw new AccessError(`添加 remote origin 失败：${r.stderr || r.stdout}`, 'publish-failed');
 			}
 
-			for (const args of [['add', '-A'], ['commit', '-m', message]]) {
-				r = await runCommand('git', ['-C', workspace, ...args], workspace, env, signal);
-				if (r.code === 0) continue;
-				if (args[0] === 'commit' && /nothing to commit|no changes added/i.test(`${r.stdout} ${r.stderr}`)) continue;
-				throw new AccessError(`GitHub 发布失败（git ${args[0]}）：${r.stderr || r.stdout}`, 'publish-failed');
+			// Stage, commit, push (write operations — skipped in dryRun)
+			if (!isDryRun) {
+				for (const args of [['add', '-A'], ['commit', '-m', message]]) {
+					r = await runCommand('git', ['-C', workspace, ...args], workspace, env, signal);
+					if (r.code === 0) continue;
+					if (args[0] === 'commit' && /nothing to commit|no changes added/i.test(`${r.stdout} ${r.stderr}`)) continue;
+					throw new AccessError(`GitHub 发布失败（git ${args[0]}）：${r.stderr || r.stdout}`, 'publish-failed');
+				}
+
+				const pushArgs = ['-u', 'origin', `HEAD:${branch}`];
+				const pushed = await runCommand('git', ['-C', workspace, 'push', ...pushArgs], workspace, env, signal);
+				if (pushed.code !== 0) {
+					if (!/non-fast-forward|fetch first|rejected/i.test(`${pushed.stdout} ${pushed.stderr}`)) {
+						throw new AccessError(`GitHub 推送失败：${pushed.stderr || pushed.stdout}`, 'publish-failed');
+					}
+					const fetched = await runCommand('git', ['-C', workspace, 'fetch', 'origin', branch], workspace, env, signal);
+					if (fetched.code !== 0) throw new AccessError(`远程分支 ${branch} 已存在但无法获取：${fetched.stderr || fetched.stdout}`, 'publish-failed');
+					const merged = await runCommand('git', ['-C', workspace, 'merge', '--allow-unrelated-histories', '--no-edit', 'FETCH_HEAD'], workspace, env, signal);
+					if (merged.code !== 0) {
+						await runCommand('git', ['-C', workspace, 'merge', '--abort'], workspace, env, signal);
+						throw new AccessError(`远程 ${branch} 分支已有内容，自动合并失败（可能存在文件冲突）。请在项目中手动合并后重试：${merged.stderr || merged.stdout}`, 'merge-conflict');
+					}
+					const retried = await runCommand('git', ['-C', workspace, 'push', ...pushArgs], workspace, env, signal);
+					if (retried.code !== 0) throw new AccessError(`合并远程分支后推送仍失败：${retried.stderr || retried.stdout}`, 'publish-failed');
+					result.mergedRemote = true;
+				}
+
+				if (input.pushTags === true) {
+					r = await runCommand('git', ['-C', workspace, 'push', 'origin', '--tags'], workspace, env, signal);
+					if (r.code !== 0) throw new AccessError(`推送 Git 标签失败：${r.stderr || r.stdout}`, 'publish-failed');
+					result.tagsPushed = true;
+				}
 			}
 
-			// A project normally targets a repository this call just created (empty), but a
-			// repository prepared on the web already carries a stub commit. A plain push is
-			// then rejected as non-fast-forward, so integrate that branch once and retry
-			// instead of leaving the project unpushed.
-			const pushArgs = ['-u', 'origin', `HEAD:${branch}`];
-			const pushed = await runCommand('git', ['-C', workspace, 'push', ...pushArgs], workspace, env, signal);
-			if (pushed.code !== 0) {
-				if (!/non-fast-forward|fetch first|rejected/i.test(`${pushed.stdout} ${pushed.stderr}`)) {
-					throw new AccessError(`GitHub 推送失败：${pushed.stderr || pushed.stdout}`, 'publish-failed');
-				}
-				const fetched = await runCommand('git', ['-C', workspace, 'fetch', 'origin', branch], workspace, env, signal);
-				if (fetched.code !== 0) throw new AccessError(`远程分支 ${branch} 已存在但无法获取：${fetched.stderr || fetched.stdout}`, 'publish-failed');
-				const merged = await runCommand('git', ['-C', workspace, 'merge', '--allow-unrelated-histories', '--no-edit', 'FETCH_HEAD'], workspace, env, signal);
-				if (merged.code !== 0) {
-					await runCommand('git', ['-C', workspace, 'merge', '--abort'], workspace, env, signal);
-					throw new AccessError(`远程 ${branch} 分支已有内容，自动合并失败（可能存在文件冲突）。请在项目中手动合并后重试：${merged.stderr || merged.stdout}`, 'merge-conflict');
-				}
-				const retried = await runCommand('git', ['-C', workspace, 'push', ...pushArgs], workspace, env, signal);
-				if (retried.code !== 0) throw new AccessError(`合并远程分支后推送仍失败：${retried.stderr || retried.stdout}`, 'publish-failed');
-				result.mergedRemote = true;
-			}
-
-			if (input.pushTags === true) {
-				r = await runCommand('git', ['-C', workspace, 'push', 'origin', '--tags'], workspace, env, signal);
-				if (r.code !== 0) throw new AccessError(`推送 Git 标签失败：${r.stderr || r.stdout}`, 'publish-failed');
-				result.tagsPushed = true;
-			}
-			result.github = { repo, branch, pushed: true, initialized: result.gitInitialized === true };
+			result.github = { repo, branch, pushed: !isDryRun, initialized: result.gitInitialized === true };
 		}
+
+		/* ==================== npm ==================== */
+
 		if (input.npmPublish === true) {
+			// package.json validation (always runs)
 			const manifestPath = join(workspace, 'package.json');
 			let manifest;
-			try { manifest = JSON.parse(await (await import('node:fs/promises')).readFile(manifestPath, 'utf8')); }
+			try { manifest = JSON.parse(await readFile(manifestPath, 'utf8')); }
 			catch { throw new AccessError('workspace 缺少有效 package.json，无法发布 npm 包。', 'invalid-package'); }
-			if (manifest.private === true) throw new AccessError('package.json 标记为 private，npm 不允许发布；请明确改为 false。', 'private-package');
-			if (typeof manifest.name !== 'string' || manifest.name.startsWith('@local/')) throw new AccessError('请先在 package.json 设置正式 npm 包名（不可使用 @local scope）。', 'invalid-package-name');
+
+			const pkgName = typeof manifest.name === 'string' ? manifest.name : '';
+			const pkgVersion = typeof manifest.version === 'string' ? manifest.version : '';
+			checks.push({ target: 'npm', check: 'package-json', ok: pkgName !== '', detail: pkgName ? `${pkgName}@${pkgVersion}` : '缺少 name 字段' });
+
+			if (manifest.private === true) {
+				checks.push({ target: 'npm', check: 'private-flag', ok: false, detail: 'package.json 标记为 private: true，npm 不允许发布' });
+				if (!isDryRun) throw new AccessError('package.json 标记为 private，npm 不允许发布；请明确改为 false。', 'private-package');
+			} else {
+				checks.push({ target: 'npm', check: 'private-flag', ok: true, detail: 'ok' });
+			}
+
+			if (typeof manifest.name !== 'string' || manifest.name.startsWith('@local/')) {
+				checks.push({ target: 'npm', check: 'package-name', ok: false, detail: pkgName || '未设置正式包名' });
+				if (!isDryRun) throw new AccessError('请先在 package.json 设置正式 npm 包名（不可使用 @local scope）。', 'invalid-package-name');
+			} else {
+				checks.push({ target: 'npm', check: 'package-name', ok: true, detail: pkgName });
+			}
+
+			// npm credential check (always runs)
 			const npm = await this.readGrant(this.findSource('registry.npmjs.org'));
-			if (!npm?.token) throw new AccessError('npm 尚未连接，请先在插件页面完成连接。', 'not-connected');
-			const dir = await mkdtemp(join(tmpdir(), 'dsh-rpa-npm-'));
-			const config = join(dir, 'npmrc');
+			if (!npm?.token) {
+				checks.push({ target: 'npm', check: 'npm-credential', ok: false, detail: 'npm 未连接' });
+				throw new AccessError('npm 尚未连接，请先在插件页面完成连接。', 'not-connected');
+			}
+			checks.push({ target: 'npm', check: 'npm-credential', ok: true, detail: npm.account });
+
+			// Version availability check (read-only, always runs)
+			const encodedName = pkgName.replace('/', '%2F');
 			try {
-				await writeFile(config, `//registry.npmjs.org/:_authToken=${npm.token}\nalways-auth=true\n`, { encoding: 'utf8', mode: 0o600 });
-				const npmCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-				const r = await runCommand(process.execPath, [npmCli, 'publish', '--registry', 'https://registry.npmjs.org/'], workspace, { ...process.env, NPM_CONFIG_USERCONFIG: config }, signal);
-				if (r.code !== 0) throw new AccessError(`npm 发布失败：${r.stderr || r.stdout}`, 'publish-failed');
-				result.npm = { published: true };
-			} finally { await rm(dir, { recursive: true, force: true }); }
+				const vRes = await fetchTimed(
+					new URL(`/${encodedName}/${pkgVersion}`, 'https://registry.npmjs.org'),
+					{ headers: { accept: 'application/json', ...(npm.token ? { authorization: `Bearer ${npm.token}` } : {}) } },
+					10000,
+				);
+				if (vRes.status === 404) {
+					checks.push({ target: 'npm', check: 'version-available', ok: true, detail: `${pkgVersion} 尚未发布` });
+				} else if (vRes.ok) {
+					checks.push({ target: 'npm', check: 'version-available', ok: false, detail: `${pkgVersion} 已存在于 registry，请升级版本号后重试` });
+				} else {
+					checks.push({ target: 'npm', check: 'version-available', ok: true, detail: `无法确认（HTTP ${vRes.status}）` });
+				}
+			} catch {
+				checks.push({ target: 'npm', check: 'version-available', ok: true, detail: '网络查询跳过（registry 不可达）' });
+			}
+
+			// Execute npm publish (write operation — skipped in dryRun)
+			if (!isDryRun) {
+				const dir = await mkdtemp(join(tmpdir(), 'dsh-rpa-npm-'));
+				const config = join(dir, 'npmrc');
+				const cacheDir = join(dir, 'npm-cache');
+				try {
+					// No always-auth (deprecated in npm 9+); auth is scoped to registry.npmjs.org.
+					await writeFile(config, `//registry.npmjs.org/:_authToken=${npm.token}\n`, { encoding: 'utf8', mode: 0o600 });
+					const npmCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+					// --userconfig has the highest precedence and is immune to env-var inheritance issues.
+					const r = await runCommand(
+						process.execPath,
+						[npmCli, 'publish', '--registry', 'https://registry.npmjs.org/', '--userconfig', config],
+						workspace,
+						{ ...process.env, NPM_CONFIG_USERCONFIG: config, npm_config_cache: cacheDir },
+						signal,
+					);
+					if (r.code !== 0) {
+						const detail = r.stderr?.trim() || r.stdout?.trim() || '无输出';
+						throw new AccessError(`npm 发布失败（exit ${r.code}）：${detail}`, 'publish-failed');
+					}
+
+					// Verify publish by polling the registry for version availability.
+					const verify = await this.verifyNpmPublish(pkgName, pkgVersion, npm.token, signal);
+					result.npm = {
+						publishAccepted: true,
+						version: pkgVersion,
+						registryState: verify.state,
+						...(verify.state !== 'verified'
+							? { verifyHint: `registry 尚未确认，稍后运行 npm view ${pkgName}@${pkgVersion} version 确认` }
+							: {}),
+					};
+				} finally {
+					await rm(dir, { recursive: true, force: true });
+				}
+			} else {
+				result.npm = { dryRun: true, name: pkgName, version: pkgVersion };
+			}
 		}
+
+		/* ==================== Final result ==================== */
+
+		if (isDryRun) {
+			result.dryRun = true;
+			result.pluginVersion = PLUGIN_VERSION;
+			result.checks = checks;
+			const failed = checks.filter((c) => !c.ok);
+			result.summary = failed.length === 0
+				? `全部 ${checks.length} 项检查通过，可以执行发布`
+				: `${failed.length}/${checks.length} 项检查未通过：${failed.map((c) => `${c.target}.${c.check}`).join(', ')}`;
+		}
+
 		if (!result.github && !result.npm) throw new AccessError('至少指定 githubRepo 或 npmPublish=true。', 'invalid-input');
 		return result;
+	}
+
+	/**
+	 * Poll the npm registry until the published version becomes visible.
+	 * npm PUT returns 202 before the CDN index is updated, so a single
+	 * GET right after publish will often 404. We retry with increasing
+	 * backoff (total ~2.5 min) before giving up.
+	 */
+	async verifyNpmPublish(pkgName, pkgVersion, token, signal) {
+		const delays = [3000, 5000, 8000, 12000, 18000, 25000, 35000, 50000];
+		const encodedName = pkgName.replace('/', '%2F');
+		for (let i = 0; i < delays.length; i++) {
+			if (i > 0) await new Promise((r) => setTimeout(r, delays[i - 1]));
+			if (signal?.aborted) return { state: 'aborted' };
+			try {
+				const res = await fetchTimed(
+					new URL(`/${encodedName}/${pkgVersion}`, 'https://registry.npmjs.org'),
+					{ headers: { accept: 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } },
+					10000,
+				);
+				if (res.ok) return { state: 'verified' };
+			} catch { /* retry */ }
+		}
+		return { state: 'timeout' };
 	}
 
 	async disconnect(sourceId) {
@@ -877,7 +1021,7 @@ function buildTool(manager) {
 			'管理已连接的 GitHub、GitLab 与 npm 来源，自动复用 DSH credential storage 中的授权凭据。',
 			'state/check/refresh/connect/disconnect 管理连接和权限；publish 可对指定本地项目创建/推送 GitHub 仓库和发布 npm 包。',
 			'publish 支持尚未初始化 Git 的全新项目：会自动 git init、首次提交并推送，也可用 pushTags 推送标签。',
-			'publish 必须明确指定 workspace、目标并提供固定确认串；dryRun=true 只做本地配置校验，不执行网络发布。',
+			'publish 必须明确指定 workspace、目标并提供固定确认串；dryRun=true 执行全部本地与只读远端校验（package.json、凭据连接、Git 工作区、版本冲突）并返回 checklist，不执行任何写操作。',
 		].join(' '),
 		parameters: {
 			type: 'object',
@@ -905,7 +1049,7 @@ function buildTool(manager) {
 				private: { type: 'boolean', description: 'publish: whether a newly created GitHub repository is private, default true.' },
 				npmPublish: { type: 'boolean', description: 'publish: publish the workspace package to npm.' },
 				confirm: { type: 'string', description: 'publish: must exactly equal PUBLISH_REPO_PUSH_ACCESS_1_0_0 to authorize publishing.' },
-				dryRun: { type: 'boolean', description: 'publish: validate configuration without making changes.' },
+				dryRun: { type: 'boolean', description: 'publish: run all local and read-only remote checks (package.json, credentials, git state, version conflict) and return a checklist without making changes.' },
 			},
 			required: ['action'],
 		},

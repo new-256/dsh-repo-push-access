@@ -2,6 +2,28 @@
 
 本项目遵循语义化版本规范（SemVer）。
 
+## 1.1.0
+
+- **修复：npm publish 认证静默失败。** 现在同时使用 `--userconfig <path>` 命令行参数
+  和 `NPM_CONFIG_USERCONFIG` 环境变量注入临时 npmrc，命令行参数优先级最高，
+  不受环境继承时序影响。失败时错误信息包含 npm 完整 stderr（含 `ENEEDAUTH` 等原始错误码）。
+- **修复：`published: true` 不可验证的乐观回报。** 发布成功后自动轮询 npm registry
+  （指数退避，总超时约 2.5 分钟），确认版本可安装。返回结构改为
+  `{ publishAccepted, version, registryState: 'verified'|'timeout'|'aborted' }`，
+  不再使用误导性的 `published: true`。超时时附带 `verifyHint` 供用户手动核实。
+- **修复：`dryRun` 不做任何校验。** 现在执行全部本地与只读远端校验，仅跳过写操作：
+  - package.json 可解析、`private` 不为 true、包名合法；
+  - GitHub/npm 凭据是否已连接；
+  - Git 工作区状态、user.name/user.email 是否已配置、remote 是否匹配；
+  - 目标版本是否已存在于 npm registry（只读查询）。
+  返回结构包含 `checks` 数组和 `summary` 字符串，每项含 `target`、`check`、`ok`、`detail`。
+- **移除废弃的 `always-auth=true`。** npm 9+ 对 scoped registry 已无需该项，
+  写入会在 npm 11 下产生弃用告警。
+- **npm 发布使用独立 `npm_config_cache` 目录。** 每次发布的日志写入临时目录，
+  避免与主机 npm cache 的 `logs-max` 轮转互相覆盖，失败现场更易保留。
+- 顶层 `readFile` 改为静态 `import`，移除运行时动态 `import('node:fs/promises')` 调用。
+- 更新 `repo_push_access` 工具描述中 `dryRun` 参数说明，与新行为一致。
+
 ## 1.0.2
 
 - **修复：全新项目无法推送。** 此前 `publish` 要求工作区已是 Git 仓库，
